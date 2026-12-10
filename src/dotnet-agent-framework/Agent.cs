@@ -444,7 +444,16 @@ public sealed class Agent
 
     private IReadOnlyList<ChatMessage> WithSystemPrompt(IReadOnlyList<ChatMessage> history)
     {
-        if (_options.SystemPrompt is null || (history.Count > 0 && history[0].Role == MessageRole.System))
+        if (_options.SystemPrompt is null)
+        {
+            return history;
+        }
+
+        // Skip insertion only when memory already holds the configured prompt at the front (e.g. the caller appended it).
+        // Any other leading system message, such as the summary written by SummarizingAgentMemory, is not the configured
+        // prompt, so the prompt goes first and that message follows it. A caller-pinned system message with different
+        // text is therefore preceded by the configured prompt rather than replacing it.
+        if (history.Count > 0 && history[0].Role == MessageRole.System && history[0].Content == _options.SystemPrompt)
         {
             return history;
         }

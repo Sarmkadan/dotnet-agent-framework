@@ -123,6 +123,40 @@ public class AgentTests
         Assert.Equal(2, model.StreamCalls);
     }
 
+    [Fact]
+    public async Task RunAsync_SummarizedMemory_SystemPromptStaysFirstAndSummaryFollows()
+    {
+        var summarizer = new ScriptedChatModel().Answer("S1").Answer("S2");
+        var memory = new SummarizingAgentMemory(summarizer, maxTokens: 1, keepRecentMessages: 2);
+        var model = new ScriptedChatModel().Answer("a1").Answer("a2");
+        var agent = new Agent(model, [], memory, new AgentOptions { SystemPrompt = "Be terse." });
+
+        await agent.RunAsync("u1");
+        await agent.RunAsync("u2");
+
+        // The second run is the first step after summarization, so the summary is in memory at the front of the window.
+        Assert.Equal(2, summarizer.CompletionCalls);
+        var prompt = model.Prompts[1];
+        Assert.Equal(MessageRole.System, prompt[0].Role);
+        Assert.Equal("Be terse.", prompt[0].Content);
+        Assert.Equal(MessageRole.System, prompt[1].Role);
+        Assert.Equal("Summary of earlier conversation:\nS1", prompt[1].Content);
+    }
+
+    [Fact]
+    public async Task RunAsync_MemoryAlreadyHoldsSystemPrompt_NotDuplicated()
+    {
+        var memory = new InMemoryAgentMemory();
+        await memory.AppendAsync(ChatMessage.System("Be terse."));
+        var model = new ScriptedChatModel().Answer("ok");
+        var agent = new Agent(model, [], memory, new AgentOptions { SystemPrompt = "Be terse." });
+
+        await agent.RunAsync("hi");
+
+        Assert.Equal(1, model.Prompts[0].Count(m => m.Role == MessageRole.System));
+        Assert.Equal("Be terse.", model.Prompts[0][0].Content);
+    }
+
     private static ChatCompletion Turn(params ToolCall[] calls)
         => new(ChatMessage.Assistant(string.Empty, calls));
 
