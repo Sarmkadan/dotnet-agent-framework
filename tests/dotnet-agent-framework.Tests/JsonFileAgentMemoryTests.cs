@@ -137,6 +137,50 @@ public sealed class JsonFileAgentMemoryTests : IDisposable
     }
 
     [Fact]
+    public async Task OpenAsync_CorruptMiddleLine_ThrowsInvalidDataExceptionWithLineNumber()
+    {
+        string path = PathFor("log.jsonl");
+        await File.WriteAllTextAsync(
+            path,
+            JsonSerializer.Serialize(ChatMessage.User("first")) + "\n{not json\n" + JsonSerializer.Serialize(ChatMessage.User("last")) + "\n");
+
+        InvalidDataException ex = await Assert.ThrowsAsync<InvalidDataException>(
+            () => JsonFileAgentMemory.OpenAsync(path));
+
+        Assert.Contains("Line 2", ex.Message);
+    }
+
+    [Fact]
+    public async Task OpenAsync_TruncatedFinalLine_RecoversCompleteLinesAndTruncatesFile()
+    {
+        string path = PathFor("log.jsonl");
+        string complete = JsonSerializer.Serialize(ChatMessage.User("kept")) + "\n";
+        await File.WriteAllTextAsync(path, complete + "{\"role\":\"User\",\"content\":\"cut sh");
+
+        JsonFileAgentMemory reopened = await JsonFileAgentMemory.OpenAsync(path);
+
+        Assert.Equal(["kept"], (await reopened.RecallAsync("")).Select(m => m.Content));
+        Assert.Equal(complete, await File.ReadAllTextAsync(path));
+
+        await reopened.AppendAsync(ChatMessage.User("after"));
+        Assert.Equal(["kept", "after"], (await (await JsonFileAgentMemory.OpenAsync(path)).RecallAsync(""))
+            .Select(m => m.Content));
+    }
+
+    [Fact]
+    public async Task AppendAsync_MissingNestedDirectory_CreatesDirectories()
+    {
+        string path = Path.Combine(_directory, "nested", "deeper", "log.jsonl");
+        var memory = JsonFileAgentMemory.Create(path);
+
+        await memory.AppendAsync(ChatMessage.User("hello"));
+
+        Assert.True(File.Exists(path));
+        Assert.Equal(["hello"], (await (await JsonFileAgentMemory.OpenAsync(path)).RecallAsync(""))
+            .Select(m => m.Content));
+    }
+
+    [Fact]
     public async Task Create_ExistingFile_DoesNotReplay()
     {
         string path = PathFor("log.jsonl");

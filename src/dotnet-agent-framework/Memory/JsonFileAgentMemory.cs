@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -15,8 +16,9 @@ namespace DotnetAgentFramework;
 /// non-empty one will not match the file.
 /// </para>
 /// <para>
-/// <see cref="AppendAsync"/> stores the message in <c>inner</c>, then appends its line to the file. If the file write
-/// fails, the message is already in <c>inner</c> and the exception reaches the caller.
+/// <see cref="AppendAsync"/> writes its line to the file first and stores the message in <c>inner</c> only after the
+/// write succeeds. If the write fails, <c>inner</c> is unchanged and the exception reaches the caller. Once the write
+/// starts it is not cancelled, so a cancelled append either never starts or completes in both places.
 /// <see cref="ClearAsync"/> clears <c>inner</c> and truncates the file.
 /// </para>
 /// <para>
@@ -54,9 +56,10 @@ public sealed class JsonFileAgentMemory : IAgentMemory
 
     /// <summary>
     /// Opens a conversation log and replays the stored messages into <paramref name="inner"/>. If the file does not
-    /// exist, the log starts empty. This is the preferred way to resume a conversation.
+    /// exist, the log starts empty. A final line cut short by a crash is dropped and removed from the file. This is the
+    /// preferred way to resume a conversation.
     /// </summary>
-    /// <param name="filePath">Path of the JSON Lines file. The file is created on the first append.</param>
+    /// <param name="filePath">Path of the JSON Lines file. The file and any missing parent directories are created on the first append.</param>
     /// <param name="inner">Memory that decides what the model sees. Defaults to a new <see cref="InMemoryAgentMemory"/>.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
     /// <returns>The opened memory, with every stored message replayed into <paramref name="inner"/>.</returns>
@@ -64,7 +67,7 @@ public sealed class JsonFileAgentMemory : IAgentMemory
     /// <exception cref="ArgumentException">
     /// <paramref name="filePath"/> is empty, whitespace, or contains characters that are invalid in a path.
     /// </exception>
-    /// <exception cref="InvalidDataException">A non-empty line in the file is not a valid <see cref="ChatMessage"/>.</exception>
+    /// <exception cref="InvalidDataException">A non-empty line before the last one is not a valid <see cref="ChatMessage"/>.</exception>
     public static async Task<JsonFileAgentMemory> OpenAsync(
         string filePath,
         IAgentMemory? inner = null,
@@ -79,7 +82,7 @@ public sealed class JsonFileAgentMemory : IAgentMemory
     /// Creates a conversation log without reading the file. Use this to start a fresh log. The file is not
     /// read, so any messages already in it are not replayed and will remain in it.
     /// </summary>
-    /// <param name="filePath">Path of the JSON Lines file. The file is created on the first append.</param>
+    /// <param name="filePath">Path of the JSON Lines file. The file and any missing parent directories are created on the first append.</param>
     /// <param name="inner">Memory that decides what the model sees. Defaults to a new <see cref="InMemoryAgentMemory"/>.</param>
     /// <returns>The memory.</returns>
     /// <exception cref="ArgumentNullException"><paramref name="filePath"/> is <see langword="null"/>.</exception>
@@ -100,7 +103,10 @@ public sealed class JsonFileAgentMemory : IAgentMemory
 
     /// <inheritdoc />
     /// <exception cref="ArgumentNullException"><paramref name="message"/> is <see langword="null"/>.</exception>
-    /// <exception cref="IOException">The line could not be written to the file. The message is already in <c>inner</c>.</exception>
+    /// <exception cref="IOException">
+    /// The line could not be written to the file. <c>inner</c> is unchanged; a partial line may remain in the file and
+    /// <see cref="OpenAsync"/> drops it.
+    /// </exception>
     public async Task AppendAsync(ChatMessage message, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(message);
@@ -110,8 +116,11 @@ public sealed class JsonFileAgentMemory : IAgentMemory
         await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            await _inner.AppendAsync(message, cancellationToken).ConfigureAwait(false);
-            await File.AppendAllTextAsync(FilePath, line, cancellationToken).ConfigureAwait(false);
+            CreateParentDirectory();
+            // The file is written first, so a failed write leaves inner untouched. Past this point the caller's token is
+            // not passed on: a cancellation between the two steps would leave the file and inner disagreeing.
+            await File.AppendAllTextAsync(FilePath, line, CancellationToken.None).ConfigureAwait(false);
+            await _inner.AppendAsync(message, CancellationToken.None).ConfigureAwait(false);
         }
         finally
         {
@@ -140,11 +149,21 @@ public sealed class JsonFileAgentMemory : IAgentMemory
         try
         {
             await _inner.ClearAsync(cancellationToken).ConfigureAwait(false);
+            CreateParentDirectory();
             await File.WriteAllTextAsync(FilePath, string.Empty, cancellationToken).ConfigureAwait(false);
         }
         finally
         {
             _gate.Release();
+        }
+    }
+
+    private void CreateParentDirectory()
+    {
+        string? directory = Path.GetDirectoryName(Path.GetFullPath(FilePath));
+        if (directory is not null)
+        {
+            Directory.CreateDirectory(directory);
         }
     }
 
@@ -155,7 +174,11 @@ public sealed class JsonFileAgentMemory : IAgentMemory
             return;
         }
 
-        string[] lines = await File.ReadAllLinesAsync(FilePath, cancellationToken).ConfigureAwait(false);
+        byte[] bytes = await File.ReadAllBytesAsync(FilePath, cancellationToken).ConfigureAwait(false);
+        string[] lines = Encoding.UTF8.GetString(bytes).Split('\n');
+        // '\n' is one byte and never occurs inside a multi-byte UTF-8 sequence, so this is an exact byte offset.
+        int lastCompleteEnd = Array.LastIndexOf(bytes, (byte)'\n') + 1;
+        bool hasUnterminatedTail = lastCompleteEnd < bytes.Length;
 
         for (int index = 0; index < lines.Length; index++)
         {
@@ -164,8 +187,28 @@ public sealed class JsonFileAgentMemory : IAgentMemory
                 continue;
             }
 
-            ChatMessage message = ParseLine(lines[index], index + 1);
+            // A line counts as written only once its '\n' is on disk, so only the unterminated final line can be torn.
+            bool isUnterminatedTail = hasUnterminatedTail && index == lines.Length - 1;
+            ChatMessage message;
+            try
+            {
+                message = ParseLine(lines[index], index + 1);
+            }
+            catch (InvalidDataException) when (isUnterminatedTail)
+            {
+                // A crash mid-write left a partial line. Cut it off so the conversation can be opened and appended to.
+                using FileStream stream = File.Open(FilePath, FileMode.Open, FileAccess.Write, FileShare.None);
+                stream.SetLength(lastCompleteEnd);
+                return;
+            }
+
             await _inner.AppendAsync(message, cancellationToken).ConfigureAwait(false);
+
+            if (isUnterminatedTail)
+            {
+                // The message is complete but its '\n' was lost. Terminate it so the next append starts a new line.
+                await File.AppendAllTextAsync(FilePath, "\n", cancellationToken).ConfigureAwait(false);
+            }
         }
     }
 
