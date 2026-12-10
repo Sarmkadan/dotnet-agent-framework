@@ -115,6 +115,24 @@ public sealed class SummarizingAgentMemoryTests
         Assert.Equal("m5", (await memory.RecallAsync(""))[^1].Content);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("  ")]
+    public async Task AppendAsync_SummarizerReturnsBlankText_ThrowsAndKeepsHistory(string reply)
+    {
+        var summarizer = new ScriptedChatModel().Answer("first summary").Answer(reply);
+
+        await AssertFailedSummaryKeepsHistoryAsync(summarizer);
+    }
+
+    [Fact]
+    public async Task AppendAsync_SummarizerReturnsToolCalls_ThrowsAndKeepsHistory()
+    {
+        var summarizer = new ScriptedChatModel().Answer("first summary").CallTool("lookup", new { city = "Kyiv" });
+
+        await AssertFailedSummaryKeepsHistoryAsync(summarizer);
+    }
+
     [Fact]
     public async Task ClearAsync_ResetsSummaryAndRecent()
     {
@@ -128,6 +146,29 @@ public sealed class SummarizingAgentMemoryTests
         Assert.Null(memory.Summary);
         Assert.Equal(0, memory.RecentCount);
         Assert.Empty(await memory.RecallAsync(""));
+    }
+
+    /// <summary>
+    /// Builds a history with a good first summary, then appends one more message whose summarization the scripted
+    /// reply makes fail. Asserts that the failure is reported, the previous summary survives, and no message is removed.
+    /// </summary>
+    private static async Task AssertFailedSummaryKeepsHistoryAsync(ScriptedChatModel summarizer)
+    {
+        var memory = CreateMemory(summarizer);
+        // The first summarization happens at the sixth message and covers m0..m3, leaving m4..m5 in memory.
+        await ConversationFixtures.AppendAllAsync(memory, ConversationFixtures.Alternating(8));
+
+        // The ninth message pushes the window over budget again. The second summarization fails.
+        InvalidOperationException ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => memory.AppendAsync(ChatMessage.User("m8")));
+
+        Assert.StartsWith("Summarization failed", ex.Message);
+        Assert.Null(ex.InnerException);
+        Assert.Equal("first summary", memory.Summary);
+        Assert.Equal(5, memory.RecentCount);
+        Assert.Equal(
+            new[] { "Summary of earlier conversation:\nfirst summary", "m4", "m5", "m6", "m7", "m8" },
+            (await memory.RecallAsync("")).Select(m => m.Content));
     }
 
     /// <summary>

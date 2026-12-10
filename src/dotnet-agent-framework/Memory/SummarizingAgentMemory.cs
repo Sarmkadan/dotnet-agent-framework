@@ -22,8 +22,9 @@ namespace DotnetAgentFramework;
 /// summarization pass runs per append, so the budget can still be exceeded if the recent messages alone are too large.
 /// </para>
 /// <para>
-/// If the summarizer throws, nothing is removed. The messages stay in memory, and the exception is rethrown as an
-/// <see cref="InvalidOperationException"/> with the original as its inner exception. The append that triggered the
+/// If the summarizer throws, or replies with blank text or tool calls, nothing is removed. The messages stay in memory,
+/// and the previous summary is kept. A thrown error is rethrown as an <see cref="InvalidOperationException"/> with the
+/// original as its inner exception; a bad reply raises one without an inner exception. The append that triggered the
 /// failure has still stored its message. Cancellation is not wrapped.
 /// </para>
 /// <para>
@@ -103,11 +104,13 @@ public sealed class SummarizingAgentMemory : IAgentMemory
     /// <summary>
     /// Gets the running summary of messages that were removed from memory, or <see langword="null"/> if none exist yet.
     /// </summary>
+    /// <remarks>Read without the gate, so it is a snapshot that may lag an <see cref="AppendAsync"/> still in progress.</remarks>
     public string? Summary => _summary;
 
     /// <summary>
     /// Gets the number of verbatim recent messages, excluding the pinned system message and the summary.
     /// </summary>
+    /// <remarks>Read without the gate, so it is a snapshot that may lag an <see cref="AppendAsync"/> still in progress.</remarks>
     public int RecentCount => _recent.Count;
 
     /// <inheritdoc />
@@ -210,6 +213,18 @@ public sealed class SummarizingAgentMemory : IAgentMemory
         catch (Exception ex)
         {
             throw new InvalidOperationException("Summarization failed", ex);
+        }
+
+        // A reply without text (content filter, max_tokens=0, refusal) or with tool calls is not a summary. Accepting it
+        // would replace the previous summary with nothing and drop the messages it was meant to cover.
+        if (completion.Message.ToolCalls is { Count: > 0 })
+        {
+            throw new InvalidOperationException("Summarization failed: the summarizer requested tool calls instead of a summary.");
+        }
+
+        if (string.IsNullOrWhiteSpace(completion.Message.Content))
+        {
+            throw new InvalidOperationException("Summarization failed: the summarizer returned an empty summary.");
         }
 
         // Only remove the messages once the summary exists, so a failure above loses nothing.
