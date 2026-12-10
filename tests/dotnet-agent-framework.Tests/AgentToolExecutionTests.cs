@@ -93,6 +93,44 @@ public class AgentToolExecutionTests
     }
 
     [Fact]
+    public async Task RunAsync_CallerCancelsDuringTool_MemoryHoldsOnlyUserMessage()
+    {
+        var model = new ScriptedChatModel();
+        model.Enqueue(Requests(Call("c1", "slow")));
+        var memory = new InMemoryAgentMemory();
+        var agent = new Agent(model, [new SlowTool(TimeSpan.FromSeconds(5))], memory);
+        using var cts = new CancellationTokenSource();
+        cts.CancelAfter(TimeSpan.FromMilliseconds(50));
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => agent.RunAsync("go", cts.Token));
+
+        var recalled = await memory.RecallAsync("go");
+        var message = Assert.Single(recalled);
+        Assert.Equal(MessageRole.User, message.Role);
+        Assert.Equal("go", message.Content);
+    }
+
+    [Fact]
+    public async Task RunAsync_AfterCallerCancelledDuringTool_NextRunSendsNoOrphanedToolCall()
+    {
+        var model = new ScriptedChatModel();
+        model.Enqueue(Requests(Call("c1", "slow")));
+        model.Enqueue(Answer("ok"));
+        var memory = new InMemoryAgentMemory();
+        var agent = new Agent(model, [new SlowTool(TimeSpan.FromSeconds(5))], memory);
+        using var cts = new CancellationTokenSource();
+        cts.CancelAfter(TimeSpan.FromMilliseconds(50));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => agent.RunAsync("first", cts.Token));
+
+        var result = await agent.RunAsync("second");
+
+        Assert.Equal("ok", result.FinalAnswer);
+        var secondPrompt = model.Prompts[1];
+        Assert.DoesNotContain(secondPrompt, m => m.ToolCalls is { Count: > 0 });
+        Assert.DoesNotContain(secondPrompt, m => m.Role == MessageRole.Tool);
+    }
+
+    [Fact]
     public async Task RunAsync_ParallelToolCallsTrue_ToolsRunConcurrently()
     {
         var model = new ScriptedChatModel();

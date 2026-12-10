@@ -190,17 +190,21 @@ public sealed class Agent
                 Notify(observer => observer.OnCompletionReceived(step, completion));
 
                 var assistant = ValidateModelMessage(completion.Message);
-                await AppendAsync(assistant, transcript, cancellationToken).ConfigureAwait(false);
 
                 if (assistant.ToolCalls is null || assistant.ToolCalls.Count == 0)
                 {
+                    await AppendAsync(assistant, transcript, cancellationToken).ConfigureAwait(false);
+
                     var answer = new AgentResult(assistant.Content, step, transcript, usage);
                     Notify(observer => observer.OnRunCompleted(answer));
                     return answer;
                 }
 
+                // The assistant message and its results enter memory together, once every call in the step has finished,
+                // so a cancelled step never leaves tool calls without results behind.
                 var results = await ExecuteToolCallsAsync(step, assistant.ToolCalls, cancellationToken)
                     .ConfigureAwait(false);
+                await AppendAsync(assistant, transcript, cancellationToken).ConfigureAwait(false);
                 foreach (var result in results)
                 {
                     await AppendAsync(result, transcript, cancellationToken).ConfigureAwait(false);
