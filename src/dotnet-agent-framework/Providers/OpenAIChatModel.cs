@@ -146,16 +146,19 @@ public sealed class OpenAIChatModel : IChatModel
     /// to receive the tool calls. Text yielded before that chunk stays yielded.
     /// </para>
     /// <para>
-    /// <see cref="OpenAIChatModelOptions.RequestTimeout"/> applies only until the response headers arrive. It does
-    /// not cap how long the stream stays open, so a long answer is not cut off. <see cref="HttpClient.Timeout"/> does
-    /// still apply to the whole response, so set it to <see cref="Timeout.InfiniteTimeSpan"/> for long streams. A
-    /// stalled stream is not detected; cancel <paramref name="cancellationToken"/> to stop it.
+    /// <see cref="OpenAIChatModelOptions.RequestTimeout"/> is an idle limit: it bounds each wait for the response
+    /// headers, for the error body, and for the next event. A long answer is not cut off while events keep arriving
+    /// within that window. A stalled stream fails with <see cref="TimeoutException"/>. <see cref="HttpClient.Timeout"/>
+    /// still applies to the whole response, so set it to <see cref="Timeout.InfiniteTimeSpan"/> for long streams.
+    /// Cancelling <paramref name="cancellationToken"/> stops the stream and throws <see cref="OperationCanceledException"/>.
     /// </para>
     /// </remarks>
     /// <exception cref="HttpRequestException">
     /// The endpoint answered with a non-success status. The message includes the response body.
     /// </exception>
-    /// <exception cref="TimeoutException">No response headers arrived within <see cref="OpenAIChatModelOptions.RequestTimeout"/>.</exception>
+    /// <exception cref="TimeoutException">
+    /// The response headers, the error body, or the next event did not arrive within <see cref="OpenAIChatModelOptions.RequestTimeout"/>.
+    /// </exception>
     public async IAsyncEnumerable<string> StreamAsync(
         IReadOnlyList<ChatMessage> messages,
         IReadOnlyList<ToolDefinition> tools,
@@ -163,15 +166,49 @@ public sealed class OpenAIChatModel : IChatModel
     {
         using var request = CreateRequest(messages, tools, stream: true);
         using var response = await SendHeadersAsync(request, cancellationToken).ConfigureAwait(false);
+
+        // Covers the body reads below. It is re-armed before each wait for an event, so consumer time between
+        // yields is not counted against the timeout.
+        using var idleSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        idleSource.CancelAfter(_requestTimeout);
         if (!response.IsSuccessStatusCode)
         {
-            var error = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+            string error;
+            try
+            {
+                error = await response.Content.ReadAsStringAsync(idleSource.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) when (idleSource.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                throw CreateTimeoutException(ex);
+            }
+
             throw CreateStatusException(response.StatusCode, error);
         }
 
         using var stream = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        await foreach (var data in SseParser.ReadDataLinesAsync(stream, cancellationToken).ConfigureAwait(false))
+
+        // An explicit enumerator, because a yield cannot sit inside a try block that has a catch clause.
+        await using var events = SseParser.ReadDataLinesAsync(stream, idleSource.Token).GetAsyncEnumerator(idleSource.Token);
+        while (true)
         {
+            idleSource.CancelAfter(_requestTimeout);
+            bool hasEvent;
+            try
+            {
+                hasEvent = await events.MoveNextAsync().ConfigureAwait(false);
+            }
+            catch (OperationCanceledException ex) when (idleSource.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                throw CreateTimeoutException(ex);
+            }
+
+            if (!hasEvent)
+            {
+                yield break;
+            }
+
+            var data = events.Current;
             if (data == _streamDone)
             {
                 yield break;
@@ -195,6 +232,10 @@ public sealed class OpenAIChatModel : IChatModel
             }
         }
     }
+
+    private TimeoutException CreateTimeoutException(Exception inner) => new(
+        $"OpenAI-compatible endpoint did not respond within {_requestTimeout.TotalSeconds:0.#} s.",
+        inner);
 
     private HttpRequestMessage CreateRequest(
         IReadOnlyList<ChatMessage> messages,

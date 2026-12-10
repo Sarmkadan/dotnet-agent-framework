@@ -371,6 +371,67 @@ public class OpenAIChatModelTests
         Assert.Contains("did not respond within 0.1 s", ex.Message);
     }
 
+    [Fact]
+    public async Task StreamAsync_StallAfterFirstEvent_ThrowsTimeoutException()
+    {
+        var handler = new DelayedSseHttpMessageHandler(
+            stallAfterLastEvent: true,
+            (TimeSpan.Zero, ChunkJson("first")));
+        var model = new OpenAIChatModel(CreateClient(handler), new OpenAIChatModelOptions
+        {
+            ModelId = "gpt-4o",
+            RequestTimeout = TimeSpan.FromMilliseconds(100),
+        });
+
+        var ex = await Assert.ThrowsAsync<TimeoutException>(
+            () => CollectAsync(model.StreamAsync([ChatMessage.User("hi")], [])));
+
+        Assert.Contains("did not respond within 0.1 s", ex.Message);
+        Assert.IsAssignableFrom<OperationCanceledException>(ex.InnerException);
+    }
+
+    [Fact]
+    public async Task StreamAsync_SteadyEventsLongerThanTimeout_DoNotTimeOut()
+    {
+        // Eight events 60 ms apart take about 480 ms: longer than the 250 ms window, but no single gap reaches it.
+        var events = Enumerable.Range(0, 8)
+            .Select(i => (TimeSpan.FromMilliseconds(60), ChunkJson($"w{i} ")))
+            .ToArray();
+        var handler = new DelayedSseHttpMessageHandler(stallAfterLastEvent: false, events);
+        var model = new OpenAIChatModel(CreateClient(handler), new OpenAIChatModelOptions
+        {
+            ModelId = "gpt-4o",
+            RequestTimeout = TimeSpan.FromMilliseconds(250),
+        });
+
+        var clock = System.Diagnostics.Stopwatch.StartNew();
+        var chunks = await CollectAsync(model.StreamAsync([ChatMessage.User("hi")], []));
+        clock.Stop();
+
+        Assert.True(clock.Elapsed > TimeSpan.FromMilliseconds(250), "The stream must outlast the timeout to prove the idle reset.");
+        Assert.Equal(Enumerable.Range(0, 8).Select(i => $"w{i} "), chunks);
+    }
+
+    [Fact]
+    public async Task StreamAsync_CallerCancelsDuringStall_ThrowsOperationCanceledException()
+    {
+        var handler = new DelayedSseHttpMessageHandler(
+            stallAfterLastEvent: true,
+            (TimeSpan.Zero, ChunkJson("first")));
+        var model = new OpenAIChatModel(CreateClient(handler), new OpenAIChatModelOptions
+        {
+            ModelId = "gpt-4o",
+            RequestTimeout = TimeSpan.FromSeconds(10),
+        });
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
+
+        // Not a TimeoutException: the caller's cancellation must surface as cancellation.
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => CollectAsync(model.StreamAsync([ChatMessage.User("hi")], [], cts.Token)));
+    }
+
+    private static string ChunkJson(string text) => "{\"choices\":[{\"delta\":{\"content\":\"" + text + "\"}}]}";
+
     private const string _textDeltaStream = """
         data: {"choices":[{"index":0,"delta":{"role":"assistant","content":null}}]}
 
