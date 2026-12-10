@@ -20,6 +20,34 @@ public class AgentStreamAsyncTests
     }
 
     [Fact]
+    public async Task StreamAsync_NoTools_MakesExactlyOneModelRequest()
+    {
+        var model = new ScriptedChatModel();
+        model.AnswerStreamed("Hel", "lo");
+        var agent = new Agent(model, []);
+
+        await CollectAsync(agent.StreamAsync("go"));
+
+        Assert.Equal(1, model.StreamCalls);
+        Assert.Equal(0, model.CompletionCalls);
+    }
+
+    [Fact]
+    public async Task StreamAsync_NonStreamingAnswer_YieldsCompletionTextAsOneDelta()
+    {
+        var model = new ScriptedChatModel().Answer("whole answer");
+        var memory = new InMemoryAgentMemory();
+        var agent = new Agent(model, [], memory);
+
+        var deltas = await CollectAsync(agent.StreamAsync("go"));
+
+        Assert.Equal(["whole answer"], deltas);
+        Assert.Equal(1, model.CompletionCalls);
+        var history = await memory.RecallAsync("go");
+        Assert.Equal("whole answer", history[^1].Content);
+    }
+
+    [Fact]
     public async Task StreamAsync_NoTools_AppendsFinalAssistantMessageToMemory()
     {
         var model = new ScriptedChatModel();
@@ -49,7 +77,8 @@ public class AgentStreamAsyncTests
 
         Assert.Single(tool.Invocations);
         Assert.Equal(["final"], deltas);
-        Assert.Equal(1, model.StreamCalls);
+        Assert.Equal(1, model.CompletionCalls);
+        Assert.Equal(2, model.StreamCalls);
 
         var streamedPrompt = model.Prompts[^1];
         var toolMessage = Assert.Single(streamedPrompt, m => m.Role == MessageRole.Tool);
@@ -69,8 +98,8 @@ public class AgentStreamAsyncTests
             () => CollectAsync(agent.StreamAsync("go")));
 
         Assert.Equal(2, exception.MaxSteps);
-        Assert.Equal(2, model.Prompts.Count);
-        Assert.Equal(0, model.StreamCalls);
+        Assert.Equal(2, model.CompletionCalls);
+        Assert.Equal(2, model.StreamCalls);
     }
 
     [Fact]

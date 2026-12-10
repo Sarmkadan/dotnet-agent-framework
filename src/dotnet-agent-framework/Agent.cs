@@ -221,17 +221,18 @@ public sealed class Agent
     /// steps are executed silently before the stream starts.
     /// </summary>
     /// <remarks>
-    /// Deciding whether to call a tool requires the complete, non-streaming response, so every
-    /// step is first made with <see cref="IChatModel.CompleteAsync"/>. Once a step comes back
-    /// without tool calls, its content is discarded and the same prompt is sent again through
-    /// <see cref="IChatModel.StreamAsync"/> so callers receive the answer token by token. The
-    /// answer is appended to memory only after the stream completes; if the caller stops
+    /// Each step first calls <see cref="IChatModel.StreamAsync"/>. Text it yields is the final answer and is passed
+    /// to the caller as it arrives. If the stream ends without text, the step is requested with
+    /// <see cref="IChatModel.CompleteAsync"/> instead: its tool calls are executed and the loop continues, and a
+    /// reply without tool calls is the answer, yielded in one piece. A model that streams its answer is therefore
+    /// called once per step. The answer is appended to memory only after the stream completes; if the caller stops
     /// enumerating early or the token is cancelled, nothing is recorded for that answer.
     /// Input is validated when this method is called, not when the returned sequence is first enumerated.
     /// <para>
-    /// Observers see the run as it happens. <see cref="IAgentObserver.OnRunCompleted"/> receives an
-    /// <see cref="AgentResult"/> built from the streamed text, and its <see cref="AgentResult.Usage"/> counts only the
-    /// completions made before the stream, because the stream reports no usage. If the caller stops enumerating
+    /// Observers see the run as it happens. <see cref="IAgentObserver.OnCompletionReceived"/> fires only for steps
+    /// answered through <see cref="IChatModel.CompleteAsync"/>. <see cref="IAgentObserver.OnRunCompleted"/> receives an
+    /// <see cref="AgentResult"/> built from the answer text, and its <see cref="AgentResult.Usage"/> counts only the
+    /// completions made, because the stream reports no usage. If the caller stops enumerating
     /// early, neither <see cref="IAgentObserver.OnRunCompleted"/> nor <see cref="IAgentObserver.OnRunFailed"/> is raised.
     /// </para>
     /// </remarks>
@@ -258,44 +259,9 @@ public sealed class Agent
 
         var transcript = new List<ChatMessage>();
         var usage = default(TokenUsage);
-        IReadOnlyList<ChatMessage>? finalPrompt = null;
-        var finalStep = 0;
         try
         {
             await AppendAsync(ChatMessage.User(input), transcript, cancellationToken).ConfigureAwait(false);
-
-            for (var step = 1; step <= _options.MaxSteps; step++)
-            {
-                var messages = await BuildPromptAsync(input, cancellationToken).ConfigureAwait(false);
-                Notify(observer => observer.OnStepStarted(step, messages));
-
-                var completion = await _model.CompleteAsync(messages, _toolDefinitions, cancellationToken)
-                    .ConfigureAwait(false);
-                usage += completion.Usage ?? default;
-                Notify(observer => observer.OnCompletionReceived(step, completion));
-
-                var assistant = ValidateModelMessage(completion.Message);
-                if (assistant.ToolCalls is null || assistant.ToolCalls.Count == 0)
-                {
-                    finalPrompt = messages;
-                    finalStep = step;
-                    break;
-                }
-
-                await AppendAsync(assistant, transcript, cancellationToken).ConfigureAwait(false);
-
-                var results = await ExecuteToolCallsAsync(step, assistant.ToolCalls, cancellationToken)
-                    .ConfigureAwait(false);
-                foreach (var result in results)
-                {
-                    await AppendAsync(result, transcript, cancellationToken).ConfigureAwait(false);
-                }
-            }
-
-            if (finalPrompt is null)
-            {
-                throw new AgentStepLimitExceededException(_options.MaxSteps);
-            }
         }
         catch (Exception ex)
         {
@@ -303,40 +269,143 @@ public sealed class Agent
             throw;
         }
 
-        // The loop below yields, and C# forbids yield inside a try block with a catch. The model stream is
-        // therefore advanced by hand so only MoveNextAsync sits inside a try.
-        var builder = new StringBuilder();
-        await using var deltas = _model.StreamAsync(finalPrompt!, _toolDefinitions, cancellationToken)
-            .GetAsyncEnumerator(cancellationToken);
-        while (true)
+        for (var step = 1; step <= _options.MaxSteps; step++)
         {
-            string delta;
-            try
+            var messages = await PrepareStepAsync(input, step, cancellationToken).ConfigureAwait(false);
+
+            // The loop below yields, and C# forbids yield inside a try block with a catch. The model stream is
+            // therefore advanced by hand so only MoveNextAsync sits inside a try.
+            var builder = new StringBuilder();
+            await using var deltas = _model.StreamAsync(messages, _toolDefinitions, cancellationToken)
+                .GetAsyncEnumerator(cancellationToken);
+            while (true)
             {
-                if (!await deltas.MoveNextAsync().ConfigureAwait(false))
+                string delta;
+                try
                 {
-                    break;
+                    if (!await deltas.MoveNextAsync().ConfigureAwait(false))
+                    {
+                        break;
+                    }
+
+                    delta = deltas.Current;
+                }
+                catch (Exception ex)
+                {
+                    NotifyFailed(ex);
+                    throw;
                 }
 
-                delta = deltas.Current;
-            }
-            catch (Exception ex)
-            {
-                NotifyFailed(ex);
-                throw;
+                builder.Append(delta);
+                yield return delta;
             }
 
-            builder.Append(delta);
-            yield return delta;
+            if (builder.Length > 0)
+            {
+                await FinishRunAsync(builder.ToString(), step, transcript, usage, cancellationToken).ConfigureAwait(false);
+                yield break;
+            }
+
+            // The stream ended without text, so the model is asked for this step in full. Tool calls continue the
+            // loop; a reply without tool calls is the answer.
+            var completion = await RequestCompletionAsync(step, messages, cancellationToken).ConfigureAwait(false);
+            usage += completion.Usage ?? default;
+
+            var assistant = completion.Message;
+            if (assistant.ToolCalls is null || assistant.ToolCalls.Count == 0)
+            {
+                if (assistant.Content.Length > 0)
+                {
+                    yield return assistant.Content;
+                }
+
+                await FinishRunAsync(assistant.Content, step, transcript, usage, cancellationToken).ConfigureAwait(false);
+                yield break;
+            }
+
+            await ExecuteToolStepAsync(step, assistant, assistant.ToolCalls, transcript, cancellationToken)
+                .ConfigureAwait(false);
         }
 
+        var exceeded = new AgentStepLimitExceededException(_options.MaxSteps);
+        NotifyFailed(exceeded);
+        throw exceeded;
+    }
+
+    private async Task<IReadOnlyList<ChatMessage>> PrepareStepAsync(string input, int step, CancellationToken cancellationToken)
+    {
         try
         {
-            var answer = builder.ToString();
+            var messages = await BuildPromptAsync(input, cancellationToken).ConfigureAwait(false);
+            Notify(observer => observer.OnStepStarted(step, messages));
+            return messages;
+        }
+        catch (Exception ex)
+        {
+            NotifyFailed(ex);
+            throw;
+        }
+    }
+
+    private async Task<ChatCompletion> RequestCompletionAsync(
+        int step,
+        IReadOnlyList<ChatMessage> messages,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var completion = await _model.CompleteAsync(messages, _toolDefinitions, cancellationToken)
+                .ConfigureAwait(false);
+            Notify(observer => observer.OnCompletionReceived(step, completion));
+
+            ValidateModelMessage(completion.Message);
+            return completion;
+        }
+        catch (Exception ex)
+        {
+            NotifyFailed(ex);
+            throw;
+        }
+    }
+
+    private async Task FinishRunAsync(
+        string answer,
+        int step,
+        List<ChatMessage> transcript,
+        TokenUsage usage,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
             await AppendAsync(ChatMessage.Assistant(answer), transcript, cancellationToken).ConfigureAwait(false);
 
-            var result = new AgentResult(answer, finalStep, transcript, usage);
+            var result = new AgentResult(answer, step, transcript, usage);
             Notify(observer => observer.OnRunCompleted(result));
+        }
+        catch (Exception ex)
+        {
+            NotifyFailed(ex);
+            throw;
+        }
+    }
+
+    private async Task ExecuteToolStepAsync(
+        int step,
+        ChatMessage assistant,
+        IReadOnlyList<ToolCall> calls,
+        List<ChatMessage> transcript,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            // The assistant message and its results enter memory together, once every call in the step has finished.
+            var results = await ExecuteToolCallsAsync(step, calls, cancellationToken).ConfigureAwait(false);
+
+            await AppendAsync(assistant, transcript, cancellationToken).ConfigureAwait(false);
+            foreach (var result in results)
+            {
+                await AppendAsync(result, transcript, cancellationToken).ConfigureAwait(false);
+            }
         }
         catch (Exception ex)
         {

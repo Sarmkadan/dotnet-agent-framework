@@ -80,7 +80,7 @@ public class AgentObserverTests
 
         Assert.Equal(["Hel", "lo"], deltas);
         Assert.Equal(
-            ["RunStarted:go", "StepStarted:1", "CompletionReceived:1", "RunCompleted:Hello"],
+            ["RunStarted:go", "StepStarted:1", "RunCompleted:Hello"],
             observer.Events);
         var completed = observer.Results.Single();
         Assert.Equal(1, completed.Steps);

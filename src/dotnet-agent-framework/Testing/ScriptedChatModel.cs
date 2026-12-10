@@ -9,10 +9,11 @@ namespace DotnetAgentFramework.Testing;
 /// transcript. Every prompt and tool list the model receives is recorded for assertions.
 /// </summary>
 /// <remarks>
-/// Two queues back the model. <see cref="IChatModel.CompleteAsync"/> consumes the completion queue and
-/// <see cref="IChatModel.StreamAsync"/> consumes the stream queue. <see cref="Agent.StreamAsync"/> calls
-/// both: a completion for every step, then one stream for the final answer. <see cref="AnswerStreamed"/>
-/// fills both queues, so one call covers a streamed final answer.
+/// Two queues back the model, and every scripted turn takes one slot in each. <see cref="IChatModel.CompleteAsync"/>
+/// consumes the completion queue and <see cref="IChatModel.StreamAsync"/> consumes the stream queue. A turn without
+/// streamed text (<c>Answer</c>, <c>CallTool</c>, raw completions) leaves an empty stream slot, so the stream ends
+/// without text and <see cref="Agent.StreamAsync"/> falls back to <see cref="IChatModel.CompleteAsync"/> for that step.
+/// <see cref="AnswerStreamed"/> fills both slots, so one call covers a streamed final answer.
 /// <para>
 /// Instances are thread-safe. Calling a model with an empty queue throws
 /// <see cref="InvalidOperationException"/>, which names the last user message so the missing script is easy to find.
@@ -136,8 +137,8 @@ public sealed class ScriptedChatModel : IChatModel
 
     /// <summary>
     /// Queues a streamed final answer. The chunks are yielded by the next <see cref="StreamAsync"/> call, and
-    /// their concatenation is queued as a plain answer for the next <see cref="CompleteAsync"/> call, which
-    /// <see cref="Agent.StreamAsync"/> makes before it streams.
+    /// their concatenation is queued as the next <see cref="CompleteAsync"/> reply, for callers that ask for the
+    /// whole answer instead of streaming it.
     /// </summary>
     /// <param name="chunks">Deltas in yield order. An empty list yields an empty stream.</param>
     /// <returns>This model, for chaining.</returns>
@@ -233,6 +234,7 @@ public sealed class ScriptedChatModel : IChatModel
         lock (_gate)
         {
             _completions.Enqueue(completion);
+            _streams.Enqueue([]);
         }
 
         return this;

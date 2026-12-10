@@ -100,7 +100,8 @@ public class AgentTests
         var deltas = await CollectAsync(agent.StreamAsync("go"));
 
         Assert.Equal(["ok"], deltas);
-        Assert.Equal(1, model.StreamCalls);
+        Assert.Equal(1, model.CompletionCalls);
+        Assert.Equal(2, model.StreamCalls);
         var history = await memory.RecallAsync("go");
         Assert.Equal(
             [MessageRole.User, MessageRole.Assistant, MessageRole.Tool, MessageRole.Assistant],
@@ -110,7 +111,7 @@ public class AgentTests
     }
 
     [Fact]
-    public async Task StreamAsync_StepLimitReachedWithToolCalls_ThrowsWithoutStreaming()
+    public async Task StreamAsync_StepLimitReachedWithToolCalls_ThrowsAfterMaxSteps()
     {
         var model = Script(
             Turn(new ToolCall("1", "t", default)),
@@ -118,7 +119,8 @@ public class AgentTests
         var agent = new Agent(model, [new FakeTool("t", (_, _) => Task.FromResult("ok"))], options: new AgentOptions { MaxSteps = 2 });
 
         await Assert.ThrowsAsync<AgentStepLimitExceededException>(() => CollectAsync(agent.StreamAsync("go")));
-        Assert.Equal(0, model.StreamCalls);
+        Assert.Equal(2, model.CompletionCalls);
+        Assert.Equal(2, model.StreamCalls);
     }
 
     private static ChatCompletion Turn(params ToolCall[] calls)
