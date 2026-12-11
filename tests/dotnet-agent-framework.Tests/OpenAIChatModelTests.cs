@@ -653,6 +653,133 @@ public class OpenAIChatModelTests
         Assert.Equal(["one ", "two ", "three"], chunks);
     }
 
+    [Fact]
+    public async Task CompleteAsync_ChoiceWithNullMessage_ThrowsInvalidOperationException()
+    {
+        var model = new OpenAIChatModel(
+            CreateClient(new StubHttpMessageHandler("""{"choices":[{"index":0,"message":null}]}""")),
+            "gpt-4o");
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => model.CompleteAsync([ChatMessage.User("hi")], []));
+
+        Assert.Contains("choice without a message", ex.Message);
+    }
+
+    [Fact]
+    public async Task CompleteAsync_ToolCallWithoutFunction_ThrowsInvalidOperationException()
+    {
+        const string body = """
+            {"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","type":"function"}]}}]}
+            """;
+        var model = new OpenAIChatModel(CreateClient(new StubHttpMessageHandler(body)), "gpt-4o");
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => model.CompleteAsync([ChatMessage.User("weather?")], []));
+
+        Assert.Contains("without a function", ex.Message);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    public async Task CompleteAsync_ToolCallWithBlankFunctionName_ThrowsInvalidOperationException(string name)
+    {
+        var body = "{\"choices\":[{\"message\":{\"tool_calls\":[{\"id\":\"c1\",\"function\":{\"name\":"
+            + JsonSerializer.Serialize(name)
+            + ",\"arguments\":\"{}\"}}]}}]}";
+        var model = new OpenAIChatModel(CreateClient(new StubHttpMessageHandler(body)), "gpt-4o");
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => model.CompleteAsync([ChatMessage.User("weather?")], []));
+
+        Assert.Contains("without a function name", ex.Message);
+    }
+
+    [Fact]
+    public async Task CompleteAsync_NullContentWithToolCalls_MapsToEmptyContentAndCalls()
+    {
+        const string body = """
+            {"choices":[{"message":{"role":"assistant","content":null,
+              "tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]}}]}
+            """;
+        var model = new OpenAIChatModel(CreateClient(new StubHttpMessageHandler(body)), "gpt-4o");
+
+        var completion = await model.CompleteAsync([ChatMessage.User("weather?")], []);
+
+        Assert.Equal(string.Empty, completion.Message.Content);
+        var call = Assert.Single(completion.Message.ToolCalls!);
+        Assert.Equal("c1", call.Id);
+        Assert.Equal("get_weather", call.Name);
+    }
+
+    [Fact]
+    public async Task CompleteAsync_UsageWithoutCompletionTokens_DefaultsCompletionToZero()
+    {
+        const string body = """{"choices":[{"message":{"role":"assistant","content":"hi"}}],"usage":{"prompt_tokens":7}}""";
+        var model = new OpenAIChatModel(CreateClient(new StubHttpMessageHandler(body)), "gpt-4o");
+
+        var completion = await model.CompleteAsync([ChatMessage.User("hi")], []);
+
+        Assert.Equal(new TokenUsage(7, 0), completion.Usage);
+    }
+
+    [Fact]
+    public async Task CompleteAsync_MissingUsage_MapsToNull()
+    {
+        const string body = """{"choices":[{"message":{"role":"assistant","content":"hi"}}]}""";
+        var model = new OpenAIChatModel(CreateClient(new StubHttpMessageHandler(body)), "gpt-4o");
+
+        var completion = await model.CompleteAsync([ChatMessage.User("hi")], []);
+
+        Assert.Null(completion.Usage);
+    }
+
+    [Fact]
+    public async Task CompleteAsync_TwoToolCallsWithoutIds_SynthesizesDistinctIds()
+    {
+        const string body = """
+            {"choices":[{"message":{"tool_calls":[
+              {"function":{"name":"first","arguments":"{}"}},
+              {"function":{"name":"second","arguments":"{}"}}
+            ]}}]}
+            """;
+        var model = new OpenAIChatModel(CreateClient(new StubHttpMessageHandler(body)), "llama3.1");
+
+        var completion = await model.CompleteAsync([ChatMessage.User("hi")], []);
+
+        var calls = completion.Message.ToolCalls!;
+        Assert.Equal(["call_0", "call_1"], calls.Select(call => call.Id));
+        Assert.Equal(["first", "second"], calls.Select(call => call.Name));
+    }
+
+    [Fact]
+    public async Task CompleteAsync_LiteralNullBodyWithOkStatus_ThrowsEmptyBodyException()
+    {
+        var model = new OpenAIChatModel(CreateClient(new StubHttpMessageHandler("null")), "gpt-4o");
+
+        var ex = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => model.CompleteAsync([ChatMessage.User("hi")], []));
+
+        Assert.Contains("empty body", ex.Message);
+    }
+
+    [Fact]
+    public async Task StreamAsync_UsageOnlyChunkThenDone_YieldsNothingWithoutThrowing()
+    {
+        const string body = """
+            data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":3,"total_tokens":15}}
+
+            data: [DONE]
+
+            """;
+        var model = new OpenAIChatModel(CreateClient(new StubHttpMessageHandler(body)), "gpt-4o");
+
+        var chunks = await CollectAsync(model.StreamAsync([ChatMessage.User("hi")], []));
+
+        Assert.Empty(chunks);
+    }
+
     /// <summary>Never answers; only the cancellation token can end the request.</summary>
     private sealed class HangingHandler : HttpMessageHandler
     {
