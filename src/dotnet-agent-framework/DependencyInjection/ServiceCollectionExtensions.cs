@@ -14,6 +14,8 @@ namespace DotnetAgentFramework;
 /// </remarks>
 public static class ServiceCollectionExtensions
 {
+    private const string _openAIHttpClientName = "DotnetAgentFramework.OpenAI";
+
     /// <summary>
     /// Registers <see cref="AgentOptions"/> and a scoped <see cref="Agent"/>. The agent is built from the registered
     /// <see cref="IChatModel"/>, every registered <see cref="ITool"/>, the <see cref="IAgentMemory"/> and the options.
@@ -98,8 +100,8 @@ public static class ServiceCollectionExtensions
     /// </summary>
     /// <remarks>
     /// The model owns a new <see cref="HttpClient"/> that is never disposed, because the singleton lives as long as the
-    /// container. The client does not come from <c>IHttpClientFactory</c>. To use the factory, register
-    /// <see cref="IChatModel"/> yourself with an <see cref="OpenAIChatModel"/> built from a factory-created client.
+    /// container. The client does not come from <c>IHttpClientFactory</c>. To use the factory, call
+    /// <see cref="AddOpenAIChatModelWithHttpClient"/> instead.
     /// <para>
     /// The client's <see cref="HttpClient.Timeout"/> is infinite. <see cref="OpenAIChatModelOptions.RequestTimeout"/>
     /// already bounds each request, and a finite client timeout would also cut off long streamed answers.
@@ -130,6 +132,49 @@ public static class ServiceCollectionExtensions
 #pragma warning restore CA2000
 
         return services.AddSingleton<IChatModel>(model);
+    }
+
+    /// <summary>
+    /// Registers an <see cref="OpenAIChatModel"/> as the singleton <see cref="IChatModel"/>, with its <see cref="HttpClient"/>
+    /// created by <c>IHttpClientFactory</c>. Returns the client's builder so that delegating handlers, such as retry, proxy
+    /// or logging, can be added with <see cref="HttpClientBuilderExtensions.AddHttpMessageHandler(IHttpClientBuilder, Func{DelegatingHandler})"/>.
+    /// </summary>
+    /// <remarks>
+    /// The options are applied and validated immediately, as in <see cref="AddOpenAIChatModel"/>, so an invalid configuration
+    /// throws during registration. The options are copied at registration; later changes to them have no effect.
+    /// <para>
+    /// The model keeps the one client that was created when <see cref="IChatModel"/> is first resolved. Because it is a
+    /// singleton, it does not pick up the factory's periodic handler rotation for DNS changes.
+    /// </para>
+    /// <para>
+    /// The client's <see cref="HttpClient.Timeout"/> is infinite. <see cref="OpenAIChatModelOptions.RequestTimeout"/>
+    /// already bounds each request, and a finite client timeout would also cut off long streamed answers.
+    /// </para>
+    /// </remarks>
+    /// <param name="services">The service collection to add to.</param>
+    /// <param name="configure">Sets the model, endpoint and request options. <see cref="OpenAIChatModelOptions.ModelId"/> must be set.</param>
+    /// <returns>The builder for the named client, for chaining handlers and client configuration.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="services"/> or <paramref name="configure"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException">The options are invalid, for example <see cref="OpenAIChatModelOptions.ModelId"/> is not set.</exception>
+    /// <exception cref="ArgumentOutOfRangeException">An option is out of range.</exception>
+    public static IHttpClientBuilder AddOpenAIChatModelWithHttpClient(
+        this IServiceCollection services,
+        Action<OpenAIChatModelOptions> configure)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(configure);
+
+        // ModelId is required, so the initializer needs a value. Validate rejects the empty string if configure leaves it unset.
+        var options = new OpenAIChatModelOptions { ModelId = string.Empty };
+        configure(options);
+        options.Validate();
+
+        var builder = services.AddHttpClient(_openAIHttpClientName, client => client.Timeout = Timeout.InfiniteTimeSpan);
+        services.AddSingleton<IChatModel>(sp => new OpenAIChatModel(
+            sp.GetRequiredService<IHttpClientFactory>().CreateClient(_openAIHttpClientName),
+            options));
+
+        return builder;
     }
 
     /// <summary>

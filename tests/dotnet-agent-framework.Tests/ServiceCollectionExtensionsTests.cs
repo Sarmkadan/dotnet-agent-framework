@@ -197,6 +197,53 @@ public class ServiceCollectionExtensionsTests
         Assert.Equal("ModelId", ex.ParamName);
     }
 
+    [Fact]
+    public async Task AddOpenAIChatModelWithHttpClient_HandlerAddedToBuilder_SeesRequest()
+    {
+        const string body = """{"choices":[{"message":{"role":"assistant","content":"Hello there"},"finish_reason":"stop"}]}""";
+        var primary = new StubHttpMessageHandler(body);
+        var spy = new RecordingDelegatingHandler();
+        using var provider = new ServiceCollection()
+            .AddOpenAIChatModelWithHttpClient(options => options.ModelId = "gpt-test")
+            .ConfigurePrimaryHttpMessageHandler(() => primary)
+            .AddHttpMessageHandler(() => spy)
+            .Services
+            .BuildServiceProvider();
+
+        var model = provider.GetRequiredService<IChatModel>();
+        var completion = await model.CompleteAsync([ChatMessage.User("hi")], []);
+
+        Assert.Equal("Hello there", completion.Message.Content);
+        Assert.Single(spy.Requests);
+        Assert.Single(primary.Requests);
+        Assert.EndsWith("chat/completions", spy.Requests[0].RequestUri!.AbsoluteUri);
+    }
+
+    [Fact]
+    public void AddOpenAIChatModelWithHttpClient_BaseAddressWithoutTrailingSlash_ThrowsOnRegistration()
+    {
+        var services = new ServiceCollection();
+
+        var ex = Assert.Throws<ArgumentException>(() => services.AddOpenAIChatModelWithHttpClient(options =>
+        {
+            options.ModelId = "gpt-test";
+            options.BaseAddress = new Uri("https://example.test/v1");
+        }));
+
+        Assert.Equal("BaseAddress", ex.ParamName);
+    }
+
+    private sealed class RecordingDelegatingHandler : DelegatingHandler
+    {
+        public List<HttpRequestMessage> Requests { get; } = [];
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests.Add(request);
+            return base.SendAsync(request, cancellationToken);
+        }
+    }
+
     private sealed class NoopMemory : IAgentMemory
     {
         public Task AppendAsync(ChatMessage message, CancellationToken cancellationToken = default) => Task.CompletedTask;
