@@ -6,6 +6,10 @@ public class DelegateToolTests
 {
     private sealed record GreetArgs(string Name);
 
+    private sealed record OptionalGreetArgs(string Name, string? Title = null, int? Age = null);
+
+    private sealed record NullableGreetArgs(string Name, string? Title);
+
     [Fact]
     public async Task InvokeAsync_ConstructorHandler_ForwardsArgumentsAndToken()
     {
@@ -66,6 +70,80 @@ public class DelegateToolTests
         var result = await tool.InvokeAsync(Parse("""{"name":5}"""));
 
         Assert.StartsWith("Error: tool 'greet' received arguments that could not be deserialized:", result);
+    }
+
+    [Fact]
+    public async Task Create_TypedHandler_MissingRequiredProperty_ReturnsErrorText()
+    {
+        var invoked = false;
+        var tool = DelegateTool.Create<GreetArgs>("greet", "Greets.", (args, _) =>
+        {
+            invoked = true;
+            return Task.FromResult($"Hi {args.Name}");
+        });
+
+        var result = await tool.InvokeAsync(Parse("{}"));
+
+        Assert.StartsWith("Error: tool 'greet' received arguments that could not be deserialized:", result);
+        Assert.False(invoked);
+    }
+
+    [Fact]
+    public async Task Create_TypedHandler_UnknownProperty_ReturnsErrorText()
+    {
+        var invoked = false;
+        var tool = DelegateTool.Create<GreetArgs>("greet", "Greets.", (args, _) =>
+        {
+            invoked = true;
+            return Task.FromResult($"Hi {args.Name}");
+        });
+
+        var result = await tool.InvokeAsync(Parse("""{"name":"Ada","nmae":"typo"}"""));
+
+        Assert.StartsWith("Error: tool 'greet' received arguments that could not be deserialized:", result);
+        Assert.False(invoked);
+    }
+
+    [Fact]
+    public async Task Create_TypedHandler_ExplicitNullForNonNullableString_ReturnsErrorText()
+    {
+        var invoked = false;
+        var tool = DelegateTool.Create<GreetArgs>("greet", "Greets.", (args, _) =>
+        {
+            invoked = true;
+            return Task.FromResult($"Hi {args.Name}");
+        });
+
+        var result = await tool.InvokeAsync(Parse("""{"name":null}"""));
+
+        Assert.StartsWith("Error: tool 'greet' received arguments that could not be deserialized:", result);
+        Assert.False(invoked);
+    }
+
+    [Fact]
+    public async Task Create_TypedHandler_MissingNullableAndOptionalProperties_Succeeds()
+    {
+        var tool = DelegateTool.Create<OptionalGreetArgs>(
+            "greet",
+            "Greets.",
+            (args, _) => Task.FromResult($"Hi {args.Name} title={args.Title is null} age={args.Age is null}"));
+
+        var result = await tool.InvokeAsync(Parse("""{"name":"Ada"}"""));
+
+        Assert.Equal("Hi Ada title=True age=True", result);
+    }
+
+    [Fact]
+    public async Task Create_TypedHandler_NullableConstructorParameterWithoutDefault_RequiredInSchemaAndAcceptsNull()
+    {
+        var tool = DelegateTool.Create<NullableGreetArgs>(
+            "greet",
+            "Greets.",
+            (args, _) => Task.FromResult($"Hi {args.Name} title={args.Title is null}"));
+
+        Assert.Equal(["name", "title"], tool.Definition.ParametersSchema.GetProperty("required").EnumerateArray().Select(e => e.GetString()!).ToArray());
+        Assert.Equal("Hi Ada title=True", await tool.InvokeAsync(Parse("""{"name":"Ada","title":null}""")));
+        Assert.StartsWith("Error: tool 'greet' received arguments that could not be deserialized:", await tool.InvokeAsync(Parse("""{"name":"Ada"}""")));
     }
 
     [Fact]

@@ -133,6 +133,7 @@ internal static class JsonSchemaGenerator
     {
         var properties = new JsonObject();
         var required = new JsonArray();
+        var constructorParameters = ConstructorParametersWithoutDefaults(type);
 
         foreach (var property in type.GetProperties(BindingFlags.Public | BindingFlags.Instance))
         {
@@ -159,7 +160,7 @@ internal static class JsonSchemaGenerator
 
             properties[name] = schema;
 
-            if (IsRequired(property, jsonIgnore))
+            if (IsRequired(property, jsonIgnore, constructorParameters))
             {
                 required.Add(name);
             }
@@ -181,8 +182,31 @@ internal static class JsonSchemaGenerator
             ["items"] = SchemaFor(elementType, ancestors),
         };
 
-    private static bool IsRequired(PropertyInfo property, JsonIgnoreAttribute? jsonIgnore)
+    /// <summary>
+    /// Names of the parameters of the constructor System.Text.Json binds, for parameters that have no default value.
+    /// The deserializer rejects a missing one of these regardless of nullability or ignore conditions.
+    /// </summary>
+    private static HashSet<string> ConstructorParametersWithoutDefaults(Type type)
     {
+        var constructors = type.GetConstructors(BindingFlags.Public | BindingFlags.Instance);
+        var constructor = constructors.FirstOrDefault(c => c.GetCustomAttribute<JsonConstructorAttribute>() is not null)
+            ?? (constructors.Length == 1 ? constructors[0] : null);
+
+        return constructor is null
+            ? []
+            : constructor.GetParameters()
+                .Where(p => !p.HasDefaultValue && p.Name is not null)
+                .Select(p => p.Name!)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static bool IsRequired(PropertyInfo property, JsonIgnoreAttribute? jsonIgnore, HashSet<string> constructorParameters)
+    {
+        if (constructorParameters.Contains(property.Name))
+        {
+            return true;
+        }
+
         if (jsonIgnore?.Condition is JsonIgnoreCondition.WhenWritingDefault or JsonIgnoreCondition.WhenWritingNull)
         {
             return false;
