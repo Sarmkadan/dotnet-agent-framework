@@ -8,7 +8,7 @@ namespace DotnetAgentFramework;
 /// </summary>
 /// <remarks>
 /// Writes are serialized on an internal lock, so lines from parallel tool calls never interleave.
-/// Line breaks inside the run input or an exception message are replaced with spaces to keep one event per line.
+/// Line breaks inside the run input, a tool name or an exception message are replaced with spaces to keep one event per line.
 /// </remarks>
 public sealed class ConsoleAgentObserver : IAgentObserver
 {
@@ -50,12 +50,13 @@ public sealed class ConsoleAgentObserver : IAgentObserver
 
     /// <inheritdoc />
     public void OnToolStarted(int stepNumber, ToolCall toolCall)
-        => WriteLine(FormattableString.Invariant($"[agent] step {stepNumber}: tool {toolCall.Name} started"));
+        => WriteLine(FormattableString.Invariant(
+            $"[agent] step {stepNumber}: tool {Flatten(toolCall.Name)} started"));
 
     /// <inheritdoc />
     public void OnToolCompleted(int stepNumber, ToolCall toolCall, string result, TimeSpan elapsed)
         => WriteLine(FormattableString.Invariant(
-            $"[agent] step {stepNumber}: tool {toolCall.Name} completed in {elapsed.TotalMilliseconds:0} ms"));
+            $"[agent] step {stepNumber}: tool {Flatten(toolCall.Name)} completed in {elapsed.TotalMilliseconds:0} ms"));
 
     /// <inheritdoc />
     public void OnRunCompleted(AgentResult result)
