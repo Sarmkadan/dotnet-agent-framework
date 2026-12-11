@@ -147,4 +147,35 @@ public static class ServiceCollectionExtensions
 
         return services.Replace(ServiceDescriptor.Scoped<IAgentMemory, TMemory>());
     }
+
+    /// <summary>
+    /// Replaces the default <see cref="IAgentMemory"/> with the memory that <paramref name="factory"/> creates. Use this
+    /// for memories the container cannot construct, such as those with int arguments or a static factory method. Works
+    /// whether it is called before or after <see cref="AddAgentFramework"/>.
+    /// </summary>
+    /// <remarks>
+    /// The factory runs once per scope for <see cref="ServiceLifetime.Scoped"/>, and once for the root provider for
+    /// <see cref="ServiceLifetime.Singleton"/>. The container disposes the memory if it implements <see cref="IDisposable"/>
+    /// or <see cref="IAsyncDisposable"/>. A singleton memory is shared by every conversation, so it must be thread-safe.
+    /// </remarks>
+    /// <param name="services">The service collection to add to.</param>
+    /// <param name="factory">Creates the memory. It receives the provider that resolves the memory and must not return <see langword="null"/>.</param>
+    /// <param name="lifetime">Lifetime of the memory. Defaults to <see cref="ServiceLifetime.Scoped"/>, which gives each scope its own conversation.</param>
+    /// <returns>The same service collection, for chaining.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="services"/> or <paramref name="factory"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="lifetime"/> is not a defined <see cref="ServiceLifetime"/> value.</exception>
+    public static IServiceCollection AddAgentMemory(
+        this IServiceCollection services,
+        Func<IServiceProvider, IAgentMemory> factory,
+        ServiceLifetime lifetime = ServiceLifetime.Scoped)
+    {
+        ArgumentNullException.ThrowIfNull(services);
+        ArgumentNullException.ThrowIfNull(factory);
+        if (!Enum.IsDefined(lifetime))
+        {
+            throw new ArgumentOutOfRangeException(nameof(lifetime), lifetime, "The lifetime is not a defined ServiceLifetime value.");
+        }
+
+        return services.Replace(new ServiceDescriptor(typeof(IAgentMemory), factory, lifetime));
+    }
 }

@@ -301,7 +301,14 @@ Agent agent = scope.ServiceProvider.GetRequiredService<Agent>();
 AgentResult result = await agent.RunAsync("Should I bring a jacket to Sofia tonight?");
 ```
 
-`AddAgentMemory<TMemory>()` replaces the default `InMemoryAgentMemory` with a scoped memory type.
+`AddAgentMemory<TMemory>()` replaces the default `InMemoryAgentMemory` with a scoped memory type. Memories with constructor arguments, such as `SummarizingAgentMemory`, or that are built by a static method, such as `JsonFileAgentMemory.Create`, use the overload that takes a factory and an optional lifetime:
+
+```csharp
+services.AddOpenAIChatModel(o => o.ModelId = "gpt-4o-mini")
+    .AddAgentMemory(sp => new SummarizingAgentMemory(
+        summarizer: sp.GetRequiredService<IChatModel>(),
+        maxTokens: 4000));
+```
 
 ## Testing your agent
 
