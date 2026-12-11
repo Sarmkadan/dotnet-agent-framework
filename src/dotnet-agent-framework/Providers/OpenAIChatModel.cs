@@ -19,6 +19,7 @@ public sealed class OpenAIChatModel : IChatModel
 {
     private const string _completionsPath = "chat/completions";
     private const string _streamDone = "[DONE]";
+    private static readonly TimeSpan _baseRetryDelay = TimeSpan.FromMilliseconds(500);
 
     private static readonly JsonSerializerOptions _serializerOptions = new(JsonSerializerDefaults.Web)
     {
@@ -30,6 +31,8 @@ public sealed class OpenAIChatModel : IChatModel
     private readonly double? _temperature;
     private readonly int? _maxTokens;
     private readonly TimeSpan _requestTimeout;
+    private readonly int _maxRetries;
+    private readonly TimeSpan _maxRetryDelay;
     private readonly KeyValuePair<string, string>[] _defaultHeaders;
 
     /// <summary>
@@ -87,6 +90,8 @@ public sealed class OpenAIChatModel : IChatModel
         _temperature = options.Temperature;
         _maxTokens = options.MaxTokens;
         _requestTimeout = options.RequestTimeout;
+        _maxRetries = options.MaxRetries;
+        _maxRetryDelay = options.MaxRetryDelay;
         _defaultHeaders = options.DefaultHeaders.ToArray();
         ModelId = options.ModelId;
     }
@@ -107,26 +112,16 @@ public sealed class OpenAIChatModel : IChatModel
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(tools);
 
-        using var request = CreateRequest(messages, tools, stream: false);
-
-        // The timeout covers the body read too, so a server that stalls mid-response is cut off as well.
-        using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeoutSource.CancelAfter(_requestTimeout);
-        string json;
-        try
+        // ResponseContentRead buffers the body inside each attempt, so the timeout covers the body read too
+        // and a server that stalls mid-response is cut off as well.
+        using var response = await SendWithRetriesAsync(
+            () => CreateRequest(messages, tools, stream: false),
+            HttpCompletionOption.ResponseContentRead,
+            cancellationToken).ConfigureAwait(false);
+        var json = await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
         {
-            using var response = await _httpClient.SendAsync(request, timeoutSource.Token).ConfigureAwait(false);
-            json = await response.Content.ReadAsStringAsync(timeoutSource.Token).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
-            {
-                throw CreateStatusException(response.StatusCode, json);
-            }
-        }
-        catch (OperationCanceledException ex) when (timeoutSource.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
-        {
-            throw new TimeoutException(
-                $"OpenAI-compatible endpoint did not respond within {_requestTimeout.TotalSeconds:0.#} s.",
-                ex);
+            throw CreateStatusException(response.StatusCode, json);
         }
 
         var parsed = DeserializeBody<WireResponse>(json)
@@ -164,8 +159,7 @@ public sealed class OpenAIChatModel : IChatModel
         IReadOnlyList<ToolDefinition> tools,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
-        using var request = CreateRequest(messages, tools, stream: true);
-        using var response = await SendHeadersAsync(request, cancellationToken).ConfigureAwait(false);
+        using var response = await SendHeadersAsync(messages, tools, cancellationToken).ConfigureAwait(false);
 
         // Covers the body reads below. It is re-armed before each wait for an event, so consumer time between
         // yields is not counted against the timeout.
@@ -269,16 +263,57 @@ public sealed class OpenAIChatModel : IChatModel
     }
 
     /// <summary>
-    /// Sends the request and returns once the response headers arrive. The body is left unread so it can be streamed.
+    /// Sends the request, retrying as configured, and returns once the response headers of an accepted attempt arrive.
+    /// The body is left unread so it can be streamed. Retries happen only here, never after the body starts.
     /// </summary>
-    private async Task<HttpResponseMessage> SendHeadersAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    private Task<HttpResponseMessage> SendHeadersAsync(
+        IReadOnlyList<ChatMessage> messages,
+        IReadOnlyList<ToolDefinition> tools,
+        CancellationToken cancellationToken)
+        => SendWithRetriesAsync(
+            () => CreateRequest(messages, tools, stream: true),
+            HttpCompletionOption.ResponseHeadersRead,
+            cancellationToken);
+
+    /// <summary>
+    /// Runs attempts until one returns a status that is not retryable or the retries are used up, and returns that
+    /// response. The last retryable response is returned too, so the caller reports its status. Each attempt gets a
+    /// fresh request from <paramref name="createRequest"/>, because a sent request cannot be sent again.
+    /// </summary>
+    private async Task<HttpResponseMessage> SendWithRetriesAsync(
+        Func<HttpRequestMessage> createRequest,
+        HttpCompletionOption completionOption,
+        CancellationToken cancellationToken)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            using var request = createRequest();
+            var response = await SendAttemptAsync(request, completionOption, cancellationToken).ConfigureAwait(false);
+            if (attempt >= _maxRetries || !IsRetryableStatus(response.StatusCode))
+            {
+                return response;
+            }
+
+            var delay = GetRetryDelay(response, attempt);
+            response.Dispose();
+            await Task.Delay(delay, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Sends one attempt, bounded by <see cref="OpenAIChatModelOptions.RequestTimeout"/>. A timeout is reported as <see cref="TimeoutException"/>.
+    /// </summary>
+    private async Task<HttpResponseMessage> SendAttemptAsync(
+        HttpRequestMessage request,
+        HttpCompletionOption completionOption,
+        CancellationToken cancellationToken)
     {
         using var timeoutSource = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutSource.CancelAfter(_requestTimeout);
         try
         {
             return await _httpClient
-                .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeoutSource.Token)
+                .SendAsync(request, completionOption, timeoutSource.Token)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException ex) when (timeoutSource.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
@@ -287,6 +322,47 @@ public sealed class OpenAIChatModel : IChatModel
                 $"OpenAI-compatible endpoint did not respond within {_requestTimeout.TotalSeconds:0.#} s.",
                 ex);
         }
+    }
+
+    private static bool IsRetryableStatus(HttpStatusCode statusCode) => statusCode is
+        HttpStatusCode.RequestTimeout
+        or HttpStatusCode.TooManyRequests
+        or HttpStatusCode.InternalServerError
+        or HttpStatusCode.BadGateway
+        or HttpStatusCode.ServiceUnavailable
+        or HttpStatusCode.GatewayTimeout;
+
+    /// <summary>
+    /// Returns how long to wait before the retry after <paramref name="attempt"/> (0 for the first attempt). A
+    /// <c>Retry-After</c> header in seconds or as an HTTP-date is used when present; otherwise the wait is exponential
+    /// backoff with jitter. Either way the result is capped at <see cref="OpenAIChatModelOptions.MaxRetryDelay"/>.
+    /// </summary>
+    private TimeSpan GetRetryDelay(HttpResponseMessage response, int attempt)
+    {
+        var retryAfter = response.Headers.RetryAfter;
+        if (retryAfter?.Delta is { } seconds)
+        {
+            return ClampRetryDelay(seconds);
+        }
+
+        if (retryAfter?.Date is { } date)
+        {
+            return ClampRetryDelay(date - DateTimeOffset.UtcNow);
+        }
+
+        // Equal jitter: wait between half and all of the backoff, so that clients do not retry in lockstep.
+        var backoffMs = Math.Min(_maxRetryDelay.TotalMilliseconds, _baseRetryDelay.TotalMilliseconds * Math.Pow(2, attempt));
+        return TimeSpan.FromMilliseconds(backoffMs / 2 + Random.Shared.NextDouble() * backoffMs / 2);
+    }
+
+    private TimeSpan ClampRetryDelay(TimeSpan delay)
+    {
+        if (delay < TimeSpan.Zero)
+        {
+            return TimeSpan.Zero;
+        }
+
+        return delay > _maxRetryDelay ? _maxRetryDelay : delay;
     }
 
     /// <summary>

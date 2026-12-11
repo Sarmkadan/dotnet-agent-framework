@@ -39,6 +39,20 @@ public sealed class OpenAIChatModelOptions
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(100);
 
     /// <summary>
+    /// Number of retries after the first attempt, 0 or more. Retries apply only to responses with status 408, 429,
+    /// 500, 502, 503 or 504, and only before the response body is streamed; any other failure is not retried.
+    /// Defaults to 0, which sends each request once.
+    /// </summary>
+    public int MaxRetries { get; set; }
+
+    /// <summary>
+    /// Longest wait before a retry, 0 or more. A <c>Retry-After</c> value above this is cut down to it. Without
+    /// <c>Retry-After</c>, the wait starts at 500 ms and doubles each attempt, with jitter, up to this limit.
+    /// Defaults to 30 seconds. Zero retries without waiting.
+    /// </summary>
+    public TimeSpan MaxRetryDelay { get; set; } = TimeSpan.FromSeconds(30);
+
+    /// <summary>
     /// Headers added to every request, for example <c>api-key</c> for Azure OpenAI. The Bearer token from
     /// <see cref="ApiKey"/> is set after these, so it takes precedence if both name <c>Authorization</c>.
     /// </summary>
@@ -54,8 +68,8 @@ public sealed class OpenAIChatModelOptions
     /// </exception>
     /// <exception cref="ArgumentNullException"><see cref="BaseAddress"/> or <see cref="DefaultHeaders"/> is <see langword="null"/>.</exception>
     /// <exception cref="ArgumentOutOfRangeException">
-    /// <see cref="Temperature"/> is outside 0 to 2, <see cref="MaxTokens"/> is not positive, or <see cref="RequestTimeout"/>
-    /// is not positive.
+    /// <see cref="Temperature"/> is outside 0 to 2, <see cref="MaxTokens"/> is not positive, <see cref="RequestTimeout"/>
+    /// is not positive, <see cref="MaxRetries"/> is negative, or <see cref="MaxRetryDelay"/> is negative.
     /// </exception>
     public void Validate()
     {
@@ -97,6 +111,17 @@ public sealed class OpenAIChatModelOptions
         {
             throw new ArgumentOutOfRangeException(
                 nameof(RequestTimeout), RequestTimeout, "RequestTimeout must be positive.");
+        }
+
+        if (MaxRetries < 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(MaxRetries), MaxRetries, "MaxRetries must be 0 or greater.");
+        }
+
+        if (MaxRetryDelay < TimeSpan.Zero)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(MaxRetryDelay), MaxRetryDelay, "MaxRetryDelay must be zero or positive.");
         }
 
         ArgumentNullException.ThrowIfNull(DefaultHeaders, nameof(DefaultHeaders));

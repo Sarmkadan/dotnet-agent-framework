@@ -1,5 +1,7 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Text;
 using System.Text.Json;
 using DotnetAgentFramework.Tests.Fakes;
 
@@ -779,6 +781,116 @@ public class OpenAIChatModelTests
 
         Assert.Empty(chunks);
     }
+
+    [Fact]
+    public async Task CompleteAsync_Status429ThenOk_RetriesAndSucceeds()
+    {
+        var handler = new StubHttpMessageHandler(_textResponse);
+        handler.Enqueue(ErrorResponse(HttpStatusCode.TooManyRequests));
+        var model = new OpenAIChatModel(CreateClient(handler), new OpenAIChatModelOptions
+        {
+            ModelId = "gpt-4o",
+            MaxRetries = 2,
+            MaxRetryDelay = TimeSpan.FromMilliseconds(10),
+        });
+
+        var completion = await model.CompleteAsync([ChatMessage.User("hi")], []);
+
+        Assert.Equal("Hello there", completion.Message.Content);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    [Fact]
+    public async Task CompleteAsync_RetryAfterSeconds_IsHonoured()
+    {
+        var handler = new StubHttpMessageHandler(_textResponse);
+        var throttled = ErrorResponse(HttpStatusCode.TooManyRequests);
+        throttled.Headers.RetryAfter = new RetryConditionHeaderValue(TimeSpan.FromSeconds(1));
+        handler.Enqueue(throttled);
+        var model = new OpenAIChatModel(CreateClient(handler), new OpenAIChatModelOptions
+        {
+            ModelId = "gpt-4o",
+            MaxRetries = 1,
+        });
+
+        var started = Stopwatch.GetTimestamp();
+        await model.CompleteAsync([ChatMessage.User("hi")], []);
+        var elapsed = Stopwatch.GetElapsedTime(started);
+
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.True(elapsed >= TimeSpan.FromMilliseconds(900), $"Waited only {elapsed.TotalMilliseconds:0} ms.");
+    }
+
+    [Fact]
+    public async Task CompleteAsync_BadRequest_IsNotRetried()
+    {
+        var handler = new StubHttpMessageHandler("""{"error":"bad input"}""", HttpStatusCode.BadRequest);
+        var model = new OpenAIChatModel(CreateClient(handler), new OpenAIChatModelOptions
+        {
+            ModelId = "gpt-4o",
+            MaxRetries = 3,
+            MaxRetryDelay = TimeSpan.FromMilliseconds(10),
+        });
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(
+            () => model.CompleteAsync([ChatMessage.User("hi")], []));
+
+        Assert.Equal(HttpStatusCode.BadRequest, ex.StatusCode);
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task CompleteAsync_RetriesExhausted_ThrowsWithLastStatus()
+    {
+        var handler = new StubHttpMessageHandler("""{"error":"overloaded"}""", HttpStatusCode.ServiceUnavailable);
+        var model = new OpenAIChatModel(CreateClient(handler), new OpenAIChatModelOptions
+        {
+            ModelId = "gpt-4o",
+            MaxRetries = 2,
+            MaxRetryDelay = TimeSpan.FromMilliseconds(10),
+        });
+
+        var ex = await Assert.ThrowsAsync<HttpRequestException>(
+            () => model.CompleteAsync([ChatMessage.User("hi")], []));
+
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, ex.StatusCode);
+        Assert.Equal(3, handler.Requests.Count);
+    }
+
+    [Fact]
+    public async Task CompleteAsync_DefaultMaxRetries_SendsOnce()
+    {
+        var handler = new StubHttpMessageHandler("""{"error":"slow down"}""", HttpStatusCode.TooManyRequests);
+        var model = new OpenAIChatModel(CreateClient(handler), "gpt-4o");
+
+        await Assert.ThrowsAsync<HttpRequestException>(
+            () => model.CompleteAsync([ChatMessage.User("hi")], []));
+
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task StreamAsync_Status503ThenStream_RetriesHeaderPhase()
+    {
+        var handler = new StubHttpMessageHandler(_textDeltaStream);
+        handler.Enqueue(ErrorResponse(HttpStatusCode.ServiceUnavailable));
+        var model = new OpenAIChatModel(CreateClient(handler), new OpenAIChatModelOptions
+        {
+            ModelId = "gpt-4o",
+            MaxRetries = 1,
+            MaxRetryDelay = TimeSpan.FromMilliseconds(10),
+        });
+
+        var chunks = await CollectAsync(model.StreamAsync([ChatMessage.User("hi")], []));
+
+        Assert.NotEmpty(chunks);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    private static HttpResponseMessage ErrorResponse(HttpStatusCode status) => new(status)
+    {
+        Content = new StringContent("""{"error":"busy"}""", Encoding.UTF8, "application/json"),
+    };
 
     /// <summary>Never answers; only the cancellation token can end the request.</summary>
     private sealed class HangingHandler : HttpMessageHandler
